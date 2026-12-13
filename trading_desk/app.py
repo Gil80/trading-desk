@@ -1,0 +1,523 @@
+"""Trading Desk: web UI, scheduler and notifier around TradingAgents v0.7.1.
+
+One process: a web server for the phone, a scheduler thread, and one worker
+thread that runs analyses one at a time (each run is dozens of LLM calls).
+"""
+
+import base64
+import html
+import json
+import os
+import queue
+import re
+import smtplib
+import threading
+import time
+import traceback
+from datetime import datetime
+from email.message import EmailMessage
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, unquote, urlparse
+from zoneinfo import ZoneInfo
+
+import requests
+
+DATA = Path(os.environ.get("DESK_DATA", "/data"))
+RUNS = DATA / "runs"
+WATCHLIST = DATA / "watchlist.json"
+TICKER_RE = re.compile(r"^[A-Z0-9][A-Z0-9.\-=^]{0,14}$")
+RUN_ID_RE = re.compile(r"^[A-Z0-9-]+_\d{8}_\d{6}$")
+APPROVE = {"Buy", "Overweight"}
+
+
+def load_options() -> dict:
+    path = DATA / "options.json"
+    return json.loads(path.read_text()) if path.exists() else {}
+
+
+OPT = load_options()
+TZ = ZoneInfo(OPT.get("timezone") or "Asia/Jerusalem")
+
+
+# ---------- pure helpers (covered by test_app.py) ----------
+
+def clean_ticker(raw: str) -> str | None:
+    t = (raw or "").strip().upper()
+    return t if TICKER_RE.match(t) else None
+
+
+def verdict(rating: str) -> str:
+    """The desk answers one question, 'buy now?': only Buy/Overweight is an approval."""
+    if rating in APPROVE:
+        return "APPROVED"
+    return "REVIEW" if rating == "REVIEW" else "REJECTED"
+
+
+def field(text: str, label: str) -> str:
+    """A '**Label**: value' line from an agent's rendered markdown."""
+    m = re.search(rf"\*\*{re.escape(label)}\*\*:\s*(.+)", text or "")
+    return m.group(1).strip() if m else ""
+
+
+def is_due(now: datetime, run_times: list[str], fired: set) -> str | None:
+    """The slot key to fire now, or None. Weekdays only."""
+    # shortcut: market holidays still run (wasted tokens, same data); add a holiday calendar if that costs real money.
+    hm = now.strftime("%H:%M")
+    key = f"{now.date()} {hm}"
+    if now.weekday() < 5 and hm in run_times and key not in fired:
+        return key
+    return None
+
+
+def pct(value: str | None) -> float | None:
+    m = re.search(r"[-+]?\d+(?:\.\d+)?", value or "")
+    return float(m.group()) if m else None
+
+
+# ---------- Cloudflare Access JWT check ----------
+
+def _b64(s: str) -> bytes:
+    return base64.urlsafe_b64decode(s + "=" * (-len(s) % 4))
+
+
+_KEYS: dict = {}
+
+
+def _access_key(team: str, kid: str):
+    from cryptography.hazmat.primitives.asymmetric.rsa import RSAPublicNumbers
+
+    if kid not in _KEYS:
+        certs = requests.get(f"https://{team}/cdn-cgi/access/certs", timeout=10).json()
+        for k in certs.get("keys", []):
+            n, e = (int.from_bytes(_b64(k[x]), "big") for x in ("n", "e"))
+            _KEYS[k["kid"]] = RSAPublicNumbers(e, n).public_key()
+    return _KEYS[kid]
+
+
+def access_ok(token: str, team: str, aud: str, key_for=_access_key, now=None) -> bool:
+    """Verify a Cf-Access-Jwt-Assertion: RS256 signature, audience, issuer, expiry."""
+    from cryptography.hazmat.primitives import hashes
+    from cryptography.hazmat.primitives.asymmetric import padding
+
+    try:
+        h, p, s = token.split(".")
+        header, claims = json.loads(_b64(h)), json.loads(_b64(p))
+        if header.get("alg") != "RS256":
+            return False
+        key_for(team, header["kid"]).verify(_b64(s), f"{h}.{p}".encode(), padding.PKCS1v15(), hashes.SHA256())
+        auds = claims.get("aud")
+        auds = auds if isinstance(auds, list) else [auds]
+        return (aud in auds and claims.get("iss") == f"https://{team}"
+                and claims.get("exp", 0) > (now or time.time()))
+    except Exception:
+        return False
+
+
+# ---------- runs on disk ----------
+
+def write_json(path: Path, data) -> None:
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
+    tmp.replace(path)
+
+
+def save_meta(run: dict) -> None:
+    write_json(RUNS / run["id"] / "meta.json", run)
+
+
+def load_run(run_id: str) -> dict | None:
+    if not RUN_ID_RE.match(run_id or ""):
+        return None
+    path = RUNS / run_id / "meta.json"
+    return json.loads(path.read_text(encoding="utf-8")) if path.exists() else None
+
+
+def all_runs(limit: int = 60) -> list[dict]:
+    if not RUNS.exists():
+        return []
+    metas = []
+    for d in RUNS.iterdir():
+        try:
+            metas.append(json.loads((d / "meta.json").read_text(encoding="utf-8")))
+        except (OSError, ValueError):
+            continue
+    return sorted(metas, key=lambda r: r["created"], reverse=True)[:limit]
+
+
+def get_watchlist() -> list[str]:
+    return json.loads(WATCHLIST.read_text()) if WATCHLIST.exists() else []
+
+
+JOBS: queue.Queue = queue.Queue()
+
+
+def enqueue(ticker: str, source: str) -> dict:
+    now = datetime.now(TZ)
+    run = {
+        "id": f"{re.sub(r'[^A-Z0-9]', '-', ticker)}_{now:%Y%m%d_%H%M%S}",
+        "ticker": ticker, "source": source, "status": "queued",
+        "created": now.isoformat(timespec="seconds"),
+    }
+    while (RUNS / run["id"]).exists():  # two clicks in the same second
+        time.sleep(1)
+        now = datetime.now(TZ)
+        run["id"] = f"{re.sub(r'[^A-Z0-9]', '-', ticker)}_{now:%Y%m%d_%H%M%S}"
+        run["created"] = now.isoformat(timespec="seconds")
+    (RUNS / run["id"]).mkdir(parents=True)
+    save_meta(run)
+    JOBS.put(run["id"])
+    return run
+
+
+# ---------- TradingAgents ----------
+
+def desk_config() -> dict:
+    from tradingagents.default_config import DEFAULT_CONFIG
+
+    cfg = DEFAULT_CONFIG.copy()
+    cfg.update({
+        "results_dir": str(DATA / "results"),
+        "data_cache_dir": str(DATA / "cache"),
+        "memory_log_path": str(DATA / "memory" / "trading_memory.md"),
+        "llm_provider": OPT.get("llm_provider", "anthropic"),
+        "deep_think_llm": OPT.get("deep_model", "claude-sonnet-5"),
+        "quick_think_llm": OPT.get("quick_model", "claude-haiku-4-5"),
+        "max_debate_rounds": int(OPT.get("debate_rounds", 3)),
+        "max_risk_discuss_rounds": int(OPT.get("risk_rounds", 2)),
+        "output_language": OPT.get("output_language") or "English",
+    })
+    return cfg
+
+
+def export_keys() -> None:
+    from tradingagents.llm_clients.api_key_env import get_api_key_env
+
+    env = get_api_key_env(OPT.get("llm_provider", "anthropic"))
+    for name, value in ((env, OPT.get("api_key")),
+                        ("ALPHA_VANTAGE_API_KEY", OPT.get("alpha_vantage_api_key")),
+                        ("FRED_API_KEY", OPT.get("fred_api_key"))):
+        if name and value:
+            os.environ[name] = value
+
+
+def execute(run: dict) -> None:
+    from cli.stats_handler import StatsCallbackHandler
+    from tradingagents.dataflows.date_window import get_current_date
+    from tradingagents.graph.trading_graph import TradingAgentsGraph
+
+    stats = StatsCallbackHandler()
+    ta = TradingAgentsGraph(config=desk_config(), callbacks=[stats])
+    state, rating = ta.propagate(run["ticker"], get_current_date())
+    ta.save_reports(state, run["ticker"], save_path=RUNS / run["id"] / "report")
+    trader = state.get("trader_investment_plan", "")
+    run.update({
+        "rating": rating,
+        "verdict": verdict(rating),
+        "summary": field(state.get("final_trade_decision", ""), "Executive Summary"),
+        "entry": field(trader, "Entry Price"),
+        "stop": field(trader, "Stop Loss"),
+        "sizing": field(trader, "Position Sizing"),
+        "stats": stats.get_stats(),
+    })
+
+
+def worker() -> None:
+    while True:
+        run = load_run(JOBS.get())
+        if not run:
+            continue
+        run["status"] = "running"
+        save_meta(run)
+        try:
+            execute(run)
+            run["status"] = "done"
+        except Exception as exc:
+            traceback.print_exc()
+            run.update(status="failed", error=f"{type(exc).__name__}: {exc}"[:500])
+        run["finished"] = datetime.now(TZ).isoformat(timespec="seconds")
+        save_meta(run)
+        if run["status"] == "done":
+            notify(run, email=OPT.get("email_auto", False))
+
+
+def scheduler() -> None:
+    fired: set = set()
+    while True:
+        key = is_due(datetime.now(TZ), OPT.get("run_times", []), fired)
+        if key:
+            fired.add(key)
+            for t in get_watchlist():
+                enqueue(t, "schedule")
+        time.sleep(20)
+
+
+# ---------- notifications ----------
+
+def message_text(run: dict) -> str:
+    lines = [f"{run['ticker']}: {run.get('verdict')} ({run.get('rating')})", ""]
+    if run.get("summary"):
+        lines += [run["summary"], ""]
+    lines += [f"Entry: {run.get('entry') or '-'} | Stop: {run.get('stop') or '-'} | Size: {run.get('sizing') or '-'}"]
+    if OPT.get("public_url"):
+        lines += ["", f"{OPT['public_url'].rstrip('/')}/run/{run['id']}"]
+    return "\n".join(lines)
+
+
+def report_file(run: dict) -> Path:
+    return RUNS / run["id"] / "report" / "complete_report.html"
+
+
+def send_telegram(run: dict) -> None:
+    token, chat = OPT.get("telegram_bot_token"), OPT.get("telegram_chat_id")
+    if not (token and chat):
+        raise RuntimeError("Telegram is not configured")
+    api = f"https://api.telegram.org/bot{token}"
+    r = requests.post(f"{api}/sendMessage", timeout=30,
+                      data={"chat_id": chat, "text": message_text(run)[:4000], "disable_web_page_preview": "true"})
+    r.raise_for_status()
+    with open(report_file(run), "rb") as f:
+        r = requests.post(f"{api}/sendDocument", timeout=60, data={"chat_id": chat},
+                          files={"document": (f"{run['id']}.html", f, "text/html")})
+    r.raise_for_status()
+
+
+def send_email(run: dict) -> None:
+    if not (OPT.get("smtp_user") and OPT.get("smtp_password") and OPT.get("email_to")):
+        raise RuntimeError("Email is not configured")
+    msg = EmailMessage()
+    msg["Subject"] = f"Trading desk: {run['ticker']} {run.get('verdict')} ({run.get('rating')})"
+    msg["From"], msg["To"] = OPT["smtp_user"], OPT["email_to"]
+    msg.set_content(message_text(run))
+    msg.add_attachment(report_file(run).read_bytes(), maintype="text", subtype="html",
+                       filename=f"{run['id']}.html")
+    with smtplib.SMTP(OPT.get("smtp_host") or "smtp.gmail.com", int(OPT.get("smtp_port") or 587), timeout=30) as s:
+        s.starttls()
+        s.login(OPT["smtp_user"], OPT["smtp_password"])
+        s.send_message(msg)
+
+
+def notify(run: dict, telegram: bool = True, email: bool = False) -> list[str]:
+    """Send what is configured; a failed channel is recorded, never fatal."""
+    errors = []
+    for wanted, send, name in ((telegram and OPT.get("telegram_bot_token"), send_telegram, "telegram"),
+                               (email, send_email, "email")):
+        if not wanted:
+            continue
+        try:
+            send(run)
+        except Exception as exc:
+            # requests puts the URL (with the bot token) in some errors; keep only the type.
+            errors.append(f"{name}: {type(exc).__name__}")
+    if errors:
+        run["notify_error"] = "; ".join(errors)
+        save_meta(run)
+    return errors
+
+
+# ---------- track record ----------
+
+def track_record() -> tuple[list[dict], dict]:
+    from tradingagents.memory.log import TradingMemoryLog
+
+    entries = TradingMemoryLog(desk_config()).load_entries()
+    resolved = [e for e in entries if not e["pending"]]
+    approved = [pct(e["alpha"]) for e in resolved if e["rating"] in APPROVE and pct(e["alpha"]) is not None]
+    rejected = [pct(e["alpha"]) for e in resolved if e["rating"] not in APPROVE and pct(e["alpha"]) is not None]
+    summary = {
+        "decisions": len(entries), "resolved": len(resolved),
+        "approved_n": len(approved),
+        "approved_avg_alpha": sum(approved) / len(approved) if approved else None,
+        "approved_beat_market": sum(a > 0 for a in approved),
+        "rejected_n": len(rejected),
+        "rejected_avg_alpha": sum(rejected) / len(rejected) if rejected else None,
+    }
+    return sorted(entries, key=lambda e: e["date"], reverse=True), summary
+
+
+# ---------- web ----------
+
+CSS = """
+body{font:16px/1.45 system-ui,sans-serif;margin:0;background:#0f1419;color:#e6e6e6}
+main{max-width:760px;margin:auto;padding:16px}
+a{color:#7cc4ff}h1{font-size:1.4em}h2{font-size:1.1em;margin-top:1.6em}
+.card{background:#1a2129;border-radius:10px;padding:12px 14px;margin:10px 0}
+.row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+input,button{font:inherit;padding:10px 12px;border-radius:8px;border:1px solid #33404d;background:#0f1419;color:inherit}
+button{background:#2b6cb0;border:0;cursor:pointer}button.sec{background:#33404d}
+.badge{font-weight:700;padding:2px 8px;border-radius:6px;font-size:.85em}
+.APPROVED{background:#1f7a3f}.REJECTED{background:#a33}.REVIEW,.queued,.running{background:#8a6d1a}.failed{background:#555}
+table{width:100%;border-collapse:collapse;font-size:.9em}td,th{padding:6px 4px;border-bottom:1px solid #26313b;text-align:left}
+.muted{color:#93a1ad;font-size:.85em}
+"""
+
+
+def page(title: str, body: str, refresh: bool = False) -> bytes:
+    meta = '<meta http-equiv="refresh" content="15">' if refresh else ""
+    return (f'<!doctype html><html lang="en"><head><meta charset="utf-8">'
+            f'<meta name="viewport" content="width=device-width,initial-scale=1">{meta}'
+            f"<title>{html.escape(title)}</title><style>{CSS}</style></head><body><main>"
+            f'<p class="muted"><a href="/">Desk</a> · <a href="/track">Track record</a></p>{body}</main></body></html>').encode()
+
+
+def badge(run: dict) -> str:
+    label = run.get("verdict") if run["status"] == "done" else run["status"]
+    return f'<span class="badge {html.escape(label)}">{html.escape(label)}</span>'
+
+
+def home() -> bytes:
+    runs = all_runs()
+    wl = "".join(
+        f'<form method="post" action="/watchlist/remove" style="display:inline">'
+        f'<input type="hidden" name="ticker" value="{html.escape(t)}">'
+        f'<button class="sec" title="Remove">{html.escape(t)} ✕</button></form> '
+        for t in get_watchlist()) or '<span class="muted">empty</span>'
+    rows = "".join(
+        f'<tr><td><a href="/run/{r["id"]}">{html.escape(r["ticker"])}</a></td><td>{badge(r)}</td>'
+        f'<td>{html.escape(r.get("rating", ""))}</td><td class="muted">{html.escape(r["created"][:16].replace("T", " "))}</td></tr>'
+        for r in runs)
+    busy = any(r["status"] in ("queued", "running") for r in runs)
+    times = ", ".join(OPT.get("run_times", [])) or "none"
+    return page("Trading Desk", f"""
+<h1>Trading Desk</h1>
+<div class="card"><form method="post" action="/run" class="row">
+<input name="ticker" placeholder="Ticker, e.g. NVDA or TEVA.TA" required autocapitalize="characters">
+<button>Analyze now</button></form></div>
+<h2>Watchlist</h2>
+<div class="card">{wl}
+<form method="post" action="/watchlist/add" class="row" style="margin-top:10px">
+<input name="ticker" placeholder="Add ticker" required autocapitalize="characters"><button class="sec">Add</button></form>
+<form method="post" action="/run-watchlist" style="margin-top:10px"><button>Run whole watchlist</button></form>
+<p class="muted">Scheduled on weekdays at {html.escape(times)} ({html.escape(str(TZ))}). Change times in the add-on configuration.</p></div>
+<h2>Runs</h2><div class="card"><table><tr><th>Ticker</th><th>Verdict</th><th>Rating</th><th>When</th></tr>{rows}</table></div>
+<p class="muted">Research output from language models, not financial advice. Check every number before acting.</p>
+""", refresh=busy)
+
+
+def run_page(run: dict) -> bytes:
+    e = html.escape
+    body = f'<h1>{e(run["ticker"])} {badge(run)}</h1><div class="card">'
+    if run["status"] == "done":
+        s = run.get("stats", {})
+        body += (f'<p><b>Rating:</b> {e(run["rating"])}</p><p>{e(run.get("summary", ""))}</p>'
+                 f'<p><b>Entry:</b> {e(run.get("entry") or "-")} · <b>Stop:</b> {e(run.get("stop") or "-")} · '
+                 f'<b>Size:</b> {e(run.get("sizing") or "-")}</p>'
+                 f'<p><a href="/run/{run["id"]}/report.html"><b>Full report: analysts, debate, trader, risk team</b></a></p>'
+                 f'<p class="muted">{s.get("llm_calls", 0)} LLM calls · {s.get("tokens_in", 0):,} tokens in · '
+                 f'{s.get("tokens_out", 0):,} tokens out</p>'
+                 f'<div class="row"><form method="post" action="/run/{run["id"]}/telegram"><button class="sec">Send to Telegram</button></form>'
+                 f'<form method="post" action="/run/{run["id"]}/email"><button class="sec">Email it</button></form></div>')
+    elif run["status"] == "failed":
+        body += f'<p>Failed: {e(run.get("error", ""))}</p>'
+    else:
+        body += "<p>Working. A full run takes several minutes; this page refreshes itself.</p>"
+    if run.get("notify_error"):
+        body += f'<p class="muted">Last send failed: {e(run["notify_error"])}</p>'
+    body += f'<p class="muted">Started {e(run["created"])} ({e(run["source"])})</p></div>'
+    return page(run["ticker"], body, refresh=run["status"] in ("queued", "running"))
+
+
+def track_page() -> bytes:
+    entries, s = track_record()
+    fmt = lambda v: "-" if v is None else f"{v:+.2f}%"  # noqa: E731
+    rows = "".join(
+        f'<tr><td>{html.escape(e["date"])}</td><td>{html.escape(e["ticker"])}</td><td>{html.escape(e["rating"])}</td>'
+        f'<td>{html.escape(e["raw"] or "pending")}</td><td>{html.escape(e["alpha"] or "-")}</td></tr>' for e in entries)
+    return page("Track record", f"""
+<h1>Track record</h1>
+<div class="card"><p>Each decision is scored after 5 trading days: its own return, and alpha (return minus the market index).</p>
+<p><b>Approved calls:</b> {s['approved_n']} scored, average alpha {fmt(s['approved_avg_alpha'])}, beat the market {s['approved_beat_market']} times.</p>
+<p><b>Rejected calls:</b> {s['rejected_n']} scored, average alpha {fmt(s['rejected_avg_alpha'])}.</p>
+<p class="muted">{s['decisions']} decisions, {s['resolved']} scored. Under ~30 scored calls this is noise, not proof. One decision per ticker per day is recorded.</p></div>
+<div class="card"><table><tr><th>Date</th><th>Ticker</th><th>Rating</th><th>Return</th><th>Alpha</th></tr>{rows}</table></div>""")
+
+
+class Handler(BaseHTTPRequestHandler):
+    def _send(self, code: int, body: bytes = b"", ctype: str = "text/html; charset=utf-8", location: str = ""):
+        self.send_response(code)
+        if location:
+            self.send_header("Location", location)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("X-Frame-Options", "DENY")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _allowed(self) -> bool:
+        team, aud = OPT.get("access_team_domain"), OPT.get("access_aud")
+        if not (team and aud):
+            return True  # no Access settings: rely on the port not being published (see README)
+        token = self.headers.get("Cf-Access-Jwt-Assertion", "")
+        return bool(token) and access_ok(token, team, aud)
+
+    def do_GET(self):
+        if not self._allowed():
+            return self._send(403, b"Forbidden")
+        path = unquote(urlparse(self.path).path)
+        try:
+            if path == "/":
+                return self._send(200, home())
+            if path == "/track":
+                return self._send(200, track_page())
+            m = re.match(r"^/run/([^/]+)(/report\.html)?$", path)
+            run = load_run(m.group(1)) if m else None
+            if run and m.group(2):
+                f = report_file(run)
+                return self._send(200, f.read_bytes()) if f.exists() else self._send(404, b"No report")
+            if run:
+                return self._send(200, run_page(run))
+            self._send(404, b"Not found")
+        except Exception:
+            traceback.print_exc()
+            self._send(500, b"Server error, see the add-on log")
+
+    def do_POST(self):
+        if not self._allowed():
+            return self._send(403, b"Forbidden")
+        path = urlparse(self.path).path
+        length = min(int(self.headers.get("Content-Length") or 0), 10_000)
+        form = parse_qs(self.rfile.read(length).decode("utf-8", "replace"))
+        ticker = clean_ticker(form.get("ticker", [""])[0])
+        back = "/"
+        if path == "/run" and ticker:
+            back = f"/run/{enqueue(ticker, 'manual')['id']}"
+        elif path == "/watchlist/add" and ticker:
+            write_json(WATCHLIST, sorted(set(get_watchlist()) | {ticker}))
+        elif path == "/watchlist/remove" and ticker:
+            write_json(WATCHLIST, [t for t in get_watchlist() if t != ticker])
+        elif path == "/run-watchlist":
+            for t in get_watchlist():
+                enqueue(t, "manual")
+        elif m := re.match(r"^/run/([^/]+)/(telegram|email)$", path):
+            run = load_run(m.group(1))
+            if run and run["status"] == "done":
+                notify(run, telegram=m.group(2) == "telegram", email=m.group(2) == "email")
+                back = f"/run/{run['id']}"
+        elif path in ("/run", "/watchlist/add", "/watchlist/remove"):
+            return self._send(400, page("Bad ticker", "<p>Ticker: letters, digits and . - = ^ only, up to 15 characters.</p>"))
+        self._send(303, location=back)
+
+    def log_message(self, fmt, *args):  # keep the add-on log for errors, not every page view
+        pass
+
+
+def recover() -> None:
+    """Runs cut off by a restart are marked failed, not left 'running' forever."""
+    for r in all_runs(limit=10_000):
+        if r["status"] in ("queued", "running"):
+            r.update(status="failed", error="Interrupted by an add-on restart")
+            save_meta(r)
+
+
+def main() -> None:
+    RUNS.mkdir(parents=True, exist_ok=True)
+    export_keys()
+    recover()
+    threading.Thread(target=worker, daemon=True).start()
+    threading.Thread(target=scheduler, daemon=True).start()
+    print(f"Trading Desk on :8787, provider={OPT.get('llm_provider')}, schedule={OPT.get('run_times')}", flush=True)
+    ThreadingHTTPServer(("0.0.0.0", 8787), Handler).serve_forever()
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,63 @@
+name: Trading Desk
+version: "0.1.0"
+slug: trading_desk
+description: Multi-agent stock research desk - analysts, bull/bear debate, trader, risk team, portfolio manager.
+url: https://github.com/Gil80/trading-desk
+arch:
+  - amd64
+init: false
+startup: application
+boot: auto
+# Not published on the LAN by default: the Cloudflare tunnel reaches it on the internal add-on network.
+ports:
+  8787/tcp: null
+ports_description:
+  8787/tcp: Web UI (leave empty unless you route the tunnel to the NUC's LAN IP)
+options:
+  llm_provider: anthropic
+  deep_model: claude-sonnet-5
+  quick_model: claude-haiku-4-5
+  api_key: ""
+  run_times:
+    - "16:45"
+  timezone: Asia/Jerusalem
+  debate_rounds: 3
+  risk_rounds: 2
+  output_language: English
+  public_url: ""
+  access_team_domain: ""
+  access_aud: ""
+  telegram_bot_token: ""
+  telegram_chat_id: ""
+  email_auto: false
+  smtp_host: smtp.gmail.com
+  smtp_port: 587
+  smtp_user: ""
+  smtp_password: ""
+  email_to: ""
+  alpha_vantage_api_key: ""
+  fred_api_key: ""
+schema:
+  llm_provider: list(anthropic|openai|google|openrouter|deepseek|xai)
+  deep_model: str
+  quick_model: str
+  api_key: password
+  run_times:
+    - match(^([01]\d|2[0-3]):[0-5]\d$)
+  timezone: str
+  debate_rounds: int(1,5)
+  risk_rounds: int(1,5)
+  output_language: str
+  public_url: str?
+  access_team_domain: str?
+  access_aud: str?
+  telegram_bot_token: password?
+  telegram_chat_id: str?
+  email_auto: bool
+  smtp_host: str?
+  smtp_port: port
+  smtp_user: str?
+  smtp_password: password?
+  email_to: email?
+  alpha_vantage_api_key: password?
+  fred_api_key: password?
