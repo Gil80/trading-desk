@@ -168,3 +168,29 @@ def test_telegram_html():
     run = {"id": "X_20261213_000000", "ticker": "X", "verdict": "APPROVED", "rating": "Buy", "plain": md}
     assert app.message_text(run, telegram=True).startswith("✅ <b>X: APPROVED</b> (Buy)")
     assert "**" not in app.message_text(run) and "<b>" not in app.message_text(run)  # email: plain
+
+
+def test_explanations():
+    md = ("### 📍 Key prices\n- Stop at **$128.5**.\n? If it rises to **$128.5**, you exit <now>.\n"
+          "- Plain bullet.\n### 🔄 Next\nA paragraph.\n? Why it matters.")
+    out = app.summary_html(md)
+    assert out.startswith("<h3>📍 Key prices</h3><ul><li>Stop at <b>$128.5</b>. <details")
+    assert "you exit &lt;now&gt;.</div></details></li><li>Plain bullet.</li></ul>" in out
+    assert out.endswith('<div class="p">A paragraph. ' + app.explain("Why it matters.") + "</div>")
+    run = {"id": "X_20261213_000000", "ticker": "X", "verdict": "REJECTED", "rating": "Sell", "plain": md}
+    assert "you exit" not in app.message_text(run, telegram=True)   # Telegram stays short
+    assert "you exit" in app.message_text(run)                      # email keeps it
+    page = app.run_page({**run, "status": "done", "created": "2026-12-13T20:37:04", "source": "manual"}).decode()
+    assert page.count('<details class="q">') == 5  # 2 from the summary + entry, stop, size
+
+
+def test_telegram_checkbox():
+    app.RUNS.mkdir(parents=True, exist_ok=True)
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), app.Handler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{srv.server_address[1]}"
+    on = urllib.request.urlopen(base + "/run", data=b"ticker=msft&telegram=on").url.rsplit("/", 1)[1]
+    off = urllib.request.urlopen(base + "/run", data=b"ticker=aapl").url.rsplit("/", 1)[1]
+    assert app.load_run(on)["telegram"] is True and app.load_run(off)["telegram"] is False
+    assert b'name="telegram"' in urllib.request.urlopen(base + "/").read()
+    srv.shutdown()

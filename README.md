@@ -11,7 +11,7 @@ Engine: [TradingAgents](https://github.com/TauricResearch/TradingAgents) **v0.7.
 2. **Debate:** a bull and a bear argue for `debate_rounds` rounds. A research manager weighs it.
 3. **Plan:** the trader proposes action, entry, stop and size. An aggressive, a conservative and a neutral risk analyst attack it for `risk_rounds` rounds.
 4. **Decision:** the portfolio manager rates it Buy / Overweight / Hold / Underweight / Sell.
-   - A plain-language summary (the call, if you own it, if you don't, key prices, what would change the call) is written for the run page and Telegram. One extra cheap model call.
+   - A plain-language summary (the call, if you own it, if you don't, key prices, what would change the call) is written for the run page and Telegram. One extra cheap model call. Tricky lines get a "?" button on the run page that opens a beginner explanation; Entry, Stop and Size have fixed ones. Telegram leaves these out to stay short.
    - Buy or Overweight = **APPROVED**. Hold, Underweight or Sell = **REJECTED** (the desk answers "buy now?").
 
 Every decision is scored automatically after 5 trading days (return and alpha vs the market index). The **Track record** page shows whether approved calls actually beat the market. That is your evidence before putting real money or a bigger API budget behind it.
@@ -45,6 +45,7 @@ Add-on > Configuration. Fill in `api_key`, `public_url` (your `https://trading.<
 - Models: `claude-sonnet-5` for the managers, `claude-haiku-4-5` for analysts and debaters.
 - `debate_rounds: 3`, `risk_rounds: 2`.
 - `run_times: ["16:45"]` Israel time on weekdays (US market open is 16:30). Add more times for several runs a day.
+- `telegram_auto: false`. Scheduled runs are not sent to Telegram. Manual runs have a "Send to Telegram when done" checkbox, and each run page has a Send button. Set to true to send every scheduled run.
 - `email_auto: false`. Email on demand from each run's page. Set to true to also email every finished run.
 
 Then Network: set port `8787` (needed for the Cloudflare route below). Start the add-on and check the Log tab.

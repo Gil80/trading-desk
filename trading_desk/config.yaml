@@ -1,5 +1,5 @@
 name: Trading Desk
-version: "0.2.3"
+version: "0.3.0"
 slug: trading_desk
 description: Multi-agent stock research desk - analysts, bull/bear debate, trader, risk team, portfolio manager.
 url: https://github.com/Gil80/trading-desk
@@ -29,6 +29,7 @@ options:
   access_aud: ""
   telegram_bot_token: ""
   telegram_chat_id: ""
+  telegram_auto: false
   email_auto: false
   smtp_host: smtp.gmail.com
   smtp_port: 587
@@ -52,6 +53,7 @@ schema:
   access_aud: str?
   telegram_bot_token: password?
   telegram_chat_id: str?
+  telegram_auto: bool
   email_auto: bool
   smtp_host: str?
   smtp_port: port

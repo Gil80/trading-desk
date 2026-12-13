@@ -6,6 +6,7 @@ thread that runs analyses one at a time (each run is dozens of LLM calls).
 
 import base64
 import html
+import urllib.parse
 import json
 import os
 import queue
@@ -155,11 +156,11 @@ def get_watchlist() -> list[str]:
 JOBS: queue.Queue = queue.Queue()
 
 
-def enqueue(ticker: str, source: str) -> dict:
+def enqueue(ticker: str, source: str, telegram: bool = False) -> dict:
     now = datetime.now(TZ)
     run = {
         "id": f"{re.sub(r'[^A-Z0-9]', '-', ticker)}_{now:%Y%m%d_%H%M%S}",
-        "ticker": ticker, "source": source, "status": "queued",
+        "ticker": ticker, "source": source, "status": "queued", "telegram": telegram,
         "created": now.isoformat(timespec="seconds"),
     }
     while (RUNS / run["id"]).exists():  # two clicks in the same second
@@ -209,17 +210,26 @@ ANALYSTS = ("market", "news", "fundamentals")
 
 PLAIN_PROMPT = """Rewrite this trading desk decision for a private investor who is smart but not a finance professional.
 
-Write in {language}. Be brief: at most 120 words in total. Use exactly these headings, each followed by
-one or two short bullets ("- ", one line each):
+Write in {language}. Be brief: at most 120 words in total, not counting "?" lines. Use exactly these
+headings, each followed by one or two short bullets ("- ", one line each):
 ### 🎯 The call
 ### 💼 If you own it
 ### 🛒 If you don't own it
 ### 📍 Key prices
 ### 🔄 What would change the call
 
-Rules: plain words, no jargon (if a term is unavoidable, explain it in a few words). Bold every number,
-price, percentage and date with **double asterisks**. Keep the numbers that matter (entry, stop, targets,
-size, dates). Add nothing that is not in the source. No preamble, no closing remarks.
+The reader is new to investing and only buys and sells shares. Write every bullet the way you would explain it
+to a friend: say what to do and when, in everyday words. No trading jargon in the bullets. Turn terms into plain
+actions: not "stop at $128.5" but "if it climbs above $128.5, the bet was wrong, get out"; not "a close above
+$128.27 on heavy volume pauses selling" but "if it ends a day above $128.27 with lots of buyers, hold off selling";
+"trim 25%" is "sell a quarter of your shares". If the source suggests something only experienced traders do
+(options, shorting, betting on a fall), say so in plain words and that the simple choice is to skip it.
+Bold every number, price, percentage and date with **double asterisks**. Keep the numbers that matter (prices,
+amounts, dates). Add nothing that is not in the source. No preamble, no closing remarks.
+
+Directly after a bullet that a beginner could still find unclear or misread, add one line starting with "? " that
+explains why it matters or what it means for the reader, with a tiny example if useful. At most 40 words.
+Skip the "?" line when the bullet is already obvious.
 
 PORTFOLIO MANAGER DECISION:
 {decision}
@@ -278,7 +288,7 @@ def worker() -> None:
         run["finished"] = datetime.now(TZ).isoformat(timespec="seconds")
         save_meta(run)
         if run["status"] == "done":
-            notify(run, email=OPT.get("email_auto", False))
+            notify(run, telegram=run.get("telegram", False), email=OPT.get("email_auto", False))
 
 
 def scheduler() -> None:
@@ -288,7 +298,7 @@ def scheduler() -> None:
         if key:
             fired.add(key)
             for t in get_watchlist():
-                enqueue(t, "schedule")
+                enqueue(t, "schedule", telegram=OPT.get("telegram_auto", False))
         time.sleep(20)
 
 
@@ -297,6 +307,49 @@ def scheduler() -> None:
 def paragraphs(text: str) -> list[str]:
     """Fallback for runs without a plain summary: one sentence per paragraph."""
     return [s for s in re.split(r"(?<=[.;])\s+(?=[A-Z])", text or "") if s]
+
+
+def inline_html(s: str) -> str:
+    return re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", html.escape(s, quote=False))
+
+
+def explain(text: str) -> str:
+    return (f'<details class="q"><summary title="Explain" aria-label="Explain">?</summary>'
+            f'<div>{text}</div></details>')
+
+
+def summary_html(md: str) -> str:
+    """Headings, bullets and bold; a "? " line becomes a tap-to-open explanation of the line above."""
+    out, in_list = [], False
+    for line in (md or "").splitlines():
+        s = line.strip()
+        if not s:
+            continue
+        if s.startswith("? ") and out and out[-1].endswith(("</li>", "</div>")):
+            tag = "</li>" if out[-1].endswith("</li>") else "</div>"
+            out[-1] = out[-1][: -len(tag)] + " " + explain(inline_html(s[2:])) + tag
+            continue
+        is_item = s[:2] in ("- ", "* ", "• ")
+        if in_list and not is_item:
+            out.append("</ul>")
+            in_list = False
+        if s.startswith("#"):
+            out.append(f"<h3>{inline_html(s.lstrip('#').strip().replace('**', ''))}</h3>")
+        elif is_item:
+            if not in_list:
+                out.append("<ul>")
+                in_list = True
+            out.append(f"<li>{inline_html(s[2:])}</li>")
+        else:
+            out.append(f'<div class="p">{inline_html(s)}</div>')  # <p> cannot hold <details>
+    if in_list:
+        out.append("</ul>")
+    return "".join(out)
+
+
+def drop_explanations(md: str) -> str:
+    """Telegram stays short: the "?" lines live on the run page."""
+    return "\n".join(line for line in (md or "").splitlines() if not line.strip().startswith("? "))
 
 
 def bullets(md: str) -> str:
@@ -325,7 +378,7 @@ def message_text(run: dict, limit: int | None = None, telegram: bool = False) ->
     if OPT.get("public_url"):
         head.append(f"{OPT['public_url'].rstrip('/')}/run/{run['id']}")
     if run.get("plain"):
-        body = run["plain"]
+        body = drop_explanations(run["plain"]) if telegram else run["plain"]
     else:
         body = "\n".join(paragraphs(run.get("summary", "")) + [
             "", f"Entry: {run.get('entry') or '-'}", f"Stop: {run.get('stop') or '-'}", f"Size: {run.get('sizing') or '-'}"])
@@ -423,6 +476,8 @@ def track_record() -> tuple[list[dict], dict]:
 
 # ---------- web ----------
 
+FAVICON = 'data:image/svg+xml,' + urllib.parse.quote('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" rx="14" fill="#1a2129"/><rect x="11" y="38" width="10" height="16" rx="2" fill="#2b6cb0"/><rect x="27" y="28" width="10" height="26" rx="2" fill="#2b6cb0"/><rect x="43" y="18" width="10" height="36" rx="2" fill="#2b6cb0"/><path d="M10 32 26 20l10 6 16-14" fill="none" stroke="#7cc4ff" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"/><path d="M42 10h12v12" fill="none" stroke="#7cc4ff" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"/></svg>')
+
 CSS = """
 body{font:16px/1.45 system-ui,sans-serif;margin:0;background:#0f1419;color:#e6e6e6}
 main{max-width:760px;margin:auto;padding:16px}
@@ -435,6 +490,11 @@ button{background:#2b6cb0;border:0;cursor:pointer}button.sec{background:#33404d}
 .APPROVED{background:#1f7a3f}.REJECTED{background:#a33}.REVIEW,.queued,.running{background:#8a6d1a}.failed{background:#555}
 table{width:100%;border-collapse:collapse;font-size:.9em}td,th{padding:6px 4px;border-bottom:1px solid #26313b;text-align:left}
 .muted{color:#93a1ad;font-size:.85em}
+ul{padding-left:1.2em;margin:.3em 0}li{margin:.35em 0}
+.p{margin:.5em 0}details.q{display:inline}details.q summary{display:inline-block;list-style:none;cursor:pointer;width:1.4em;height:1.4em;
+line-height:1.4em;text-align:center;border-radius:50%;background:#2b6cb0;font-weight:700;font-size:.8em;margin-left:4px}
+details.q summary::-webkit-details-marker{display:none}
+details.q[open] div{display:block;background:#0f1419;border-left:3px solid #2b6cb0;padding:8px 10px;margin:6px 0;border-radius:6px}
 """
 
 
@@ -442,6 +502,7 @@ def page(title: str, body: str, refresh: bool = False) -> bytes:
     meta = '<meta http-equiv="refresh" content="15">' if refresh else ""
     return (f'<!doctype html><html lang="en"><head><meta charset="utf-8">'
             f'<meta name="viewport" content="width=device-width,initial-scale=1">{meta}'
+            f'<link rel="icon" type="image/svg+xml" href="{FAVICON}">'
             f"<title>{html.escape(title)}</title><style>{CSS}</style></head><body><main>"
             f'<p class="muted"><a href="/">Desk</a> · <a href="/track">Track record</a></p>{body}</main></body></html>').encode()
 
@@ -464,20 +525,35 @@ def home() -> bytes:
         for r in runs)
     busy = any(r["status"] in ("queued", "running") for r in runs)
     times = ", ".join(OPT.get("run_times", [])) or "none"
+    auto = "on" if OPT.get("telegram_auto") else "off"
     return page("Trading Desk", f"""
 <h1>Trading Desk</h1>
 <div class="card"><form method="post" action="/run" class="row">
 <input name="ticker" placeholder="Ticker, e.g. NVDA or TEVA.TA" required autocapitalize="characters">
-<button>Analyze now</button></form></div>
+<button>Analyze now</button>{TG_BOX}</form></div>
 <h2>Watchlist</h2>
 <div class="card">{wl}
 <form method="post" action="/watchlist/add" class="row" style="margin-top:10px">
 <input name="ticker" placeholder="Add ticker" required autocapitalize="characters"><button class="sec">Add</button></form>
-<form method="post" action="/run-watchlist" style="margin-top:10px"><button>Run whole watchlist</button></form>
-<p class="muted">Scheduled on weekdays at {html.escape(times)} ({html.escape(str(TZ))}). Change times in the add-on configuration.</p></div>
+<form method="post" action="/run-watchlist" class="row" style="margin-top:10px"><button>Run whole watchlist</button>{TG_BOX}</form>
+<p class="muted">Scheduled on weekdays at {html.escape(times)} ({html.escape(str(TZ))}). Telegram for scheduled runs: {auto}. Change both in the add-on configuration.</p></div>
 <h2>Runs</h2><div class="card"><table><tr><th>Ticker</th><th>Verdict</th><th>Rating</th><th>When</th></tr>{rows}</table></div>
 <p class="muted">Research output from language models, not financial advice. Check every number before acting.</p>
 """, refresh=busy)
+
+
+LEVELS = {
+    "entry": "The price the trader suggests buying at (or selling at, if the call is to sell). "
+             "If the stock is far from it right now, the advice is to wait.",
+    "stop": "The price where you admit the trade was wrong and get out, so a small loss can't grow. "
+            "Example: you buy at $100 with a stop at $92. If it drops to $92 you sell and lose about 8%, not more. "
+            "When the call is to sell, the stop is above the price: if it climbs there, the sell call was wrong.",
+    "size": "How much to buy or sell. \"Trim 25%\" means sell a quarter of the shares you own. "
+            "Keeping each trade small means one wrong call can't hurt your whole portfolio.",
+}
+
+TG_BOX = ('<label class="muted" style="display:flex;gap:6px;align-items:center">'
+          '<input type="checkbox" name="telegram"> Send to Telegram when done</label>')
 
 
 def run_page(run: dict) -> bytes:
@@ -486,14 +562,13 @@ def run_page(run: dict) -> bytes:
     if run["status"] == "done":
         s = run.get("stats", {})
         if run.get("plain"):
-            from markdown_it import MarkdownIt  # installed with TradingAgents; html off escapes model output
-
-            summary = MarkdownIt("commonmark", {"html": False}).render(run["plain"])
+            summary = summary_html(run["plain"])
         else:
             summary = "".join(f"<p>{e(s)}</p>" for s in paragraphs(run.get("summary", "")))
         body += (f'<p><b>Rating:</b> {e(run["rating"])}</p>{summary}'
-                 f'<h3>Trader\'s levels</h3><p><b>Entry:</b> {e(run.get("entry") or "-")}<br>'
-                 f'<b>Stop:</b> {e(run.get("stop") or "-")}</p><p><b>Size:</b> {e(run.get("sizing") or "-")}</p>'
+                 f'<h3>Trader\'s levels</h3><div class="p"><b>Entry:</b> {e(run.get("entry") or "-")} {explain(LEVELS["entry"])}</div>'
+                 f'<div class="p"><b>Stop:</b> {e(run.get("stop") or "-")} {explain(LEVELS["stop"])}</div>'
+                 f'<div class="p"><b>Size:</b> {e(run.get("sizing") or "-")} {explain(LEVELS["size"])}</div>'
                  f'<p><a href="/run/{run["id"]}/report.html"><b>Full report: analysts, debate, trader, risk team</b></a></p>'
                  f'<p class="muted">{s.get("llm_calls", 0)} LLM calls · {s.get("tokens_in", 0):,} tokens in · '
                  f'{s.get("tokens_out", 0):,} tokens out</p>'
@@ -572,14 +647,14 @@ class Handler(BaseHTTPRequestHandler):
         ticker = clean_ticker(form.get("ticker", [""])[0])
         back = "/"
         if path == "/run" and ticker:
-            back = f"/run/{enqueue(ticker, 'manual')['id']}"
+            back = f"/run/{enqueue(ticker, 'manual', telegram='telegram' in form)['id']}"
         elif path == "/watchlist/add" and ticker:
             write_json(WATCHLIST, sorted(set(get_watchlist()) | {ticker}))
         elif path == "/watchlist/remove" and ticker:
             write_json(WATCHLIST, [t for t in get_watchlist() if t != ticker])
         elif path == "/run-watchlist":
             for t in get_watchlist():
-                enqueue(t, "manual")
+                enqueue(t, "manual", telegram="telegram" in form)
         elif m := re.match(r"^/run/([^/]+)/(telegram|email)$", path):
             run = load_run(m.group(1))
             if run and run["status"] == "done":
