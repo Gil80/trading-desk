@@ -14,6 +14,7 @@ import smtplib
 import threading
 import time
 import traceback
+import warnings
 from datetime import datetime
 from email.message import EmailMessage
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -29,6 +30,8 @@ WATCHLIST = DATA / "watchlist.json"
 TICKER_RE = re.compile(r"^[A-Z0-9][A-Z0-9.\-=^]{0,14}$")
 RUN_ID_RE = re.compile(r"^[A-Z0-9-]+_\d{8}_\d{6}$")
 APPROVE = {"Buy", "Overweight"}
+# TradingAgents v0.7.1's model list predates newer models; it only warns and carries on.
+warnings.filterwarnings("ignore", message=r"Model '.*' is not in the known model list")
 
 
 def load_options() -> dict:

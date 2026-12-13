@@ -1,5 +1,5 @@
 name: Trading Desk
-version: "0.2.2"
+version: "0.2.3"
 slug: trading_desk
 description: Multi-agent stock research desk - analysts, bull/bear debate, trader, risk team, portfolio manager.
 url: https://github.com/Gil80/trading-desk
