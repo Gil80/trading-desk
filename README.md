@@ -64,7 +64,7 @@ With those two set, the app rejects any request that did not pass Cloudflare Acc
 
 ### 5. Use it
 
-Open `https://trading.<your-domain>` on your phone. Add tickers to the watchlist (US: `NVDA`; Tel Aviv: `TEVA.TA`; crypto: `BTC-USD`) or analyze one now. A run takes several minutes. Its page shows the verdict, the trader's levels, token usage and a link to the full report.
+Open `https://trading.<your-domain>` on your phone. Add tickers to the watchlist (US: `NVDA`; Tel Aviv: `TEVA.TA`; crypto: `BTC-USD`) or analyze one now. Not sure of the symbol? Type the company name (`jfrog`, `nvidia`) and pick from the matches Yahoo Finance finds. A run takes several minutes. Its page shows the verdict, the trader's levels, token usage and a link to the full report.
 
 ## Cost
 

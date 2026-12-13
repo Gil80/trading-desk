@@ -24,6 +24,7 @@ from urllib.parse import parse_qs, unquote, urlparse
 from zoneinfo import ZoneInfo
 
 import requests
+import yfinance as yf
 
 DATA = Path(os.environ.get("DESK_DATA", "/data"))
 RUNS = DATA / "runs"
@@ -49,6 +50,29 @@ TZ = ZoneInfo(OPT.get("timezone") or "Asia/Jerusalem")
 def clean_ticker(raw: str) -> str | None:
     t = (raw or "").strip().upper()
     return t if TICKER_RE.match(t) else None
+
+
+def ticker_known(t: str) -> bool:
+    """Yahoo has recent prices for it. Without them the whole desk runs blind, as the GOOGLE run did."""
+    try:
+        return not yf.Ticker(t).history(period="1mo").empty
+    except Exception:
+        return False
+
+
+def ticker_matches(query: str) -> list[tuple[str, str]]:
+    """Up to 5 stocks or funds Yahoo finds for a name or near-miss symbol: (symbol, "name · exchange")."""
+    try:
+        quotes = yf.Search(query, max_results=10, news_count=0).quotes
+    except Exception:
+        return []
+    out = []
+    for q in quotes:
+        sym = clean_ticker(q.get("symbol", ""))
+        if sym and q.get("quoteType") in ("EQUITY", "ETF"):
+            name = " ".join((q.get("shortname") or q.get("longname") or "").split())
+            out.append((sym, f"{name} · {q.get('exchDisp', '')}"))
+    return out[:5]
 
 
 def verdict(rating: str) -> str:
@@ -529,17 +553,31 @@ def home() -> bytes:
     return page("Trading Desk", f"""
 <h1>Trading Desk</h1>
 <div class="card"><form method="post" action="/run" class="row">
-<input name="ticker" placeholder="Ticker, e.g. NVDA or TEVA.TA" required autocapitalize="characters">
+<input name="ticker" placeholder="Ticker or company, e.g. NVDA or jfrog" required>
 <button>Analyze now</button>{TG_BOX}</form></div>
 <h2>Watchlist</h2>
 <div class="card">{wl}
 <form method="post" action="/watchlist/add" class="row" style="margin-top:10px">
-<input name="ticker" placeholder="Add ticker" required autocapitalize="characters"><button class="sec">Add</button></form>
+<input name="ticker" placeholder="Add ticker or company" required><button class="sec">Add</button></form>
 <form method="post" action="/run-watchlist" class="row" style="margin-top:10px"><button>Run whole watchlist</button>{TG_BOX}</form>
 <p class="muted">Scheduled on weekdays at {html.escape(times)} ({html.escape(str(TZ))}). Telegram for scheduled runs: {auto}. Change both in the add-on configuration.</p></div>
 <h2>Runs</h2><div class="card"><table><tr><th>Ticker</th><th>Verdict</th><th>Rating</th><th>When</th></tr>{rows}</table></div>
 <p class="muted">Research output from language models, not financial advice. Check every number before acting.</p>
 """, refresh=busy)
+
+
+def suggest_page(action: str, raw: str, matches: list, telegram: bool) -> bytes:
+    e = html.escape
+    if not matches:
+        return page("Not found", f'<h1>Not found</h1><div class="card"><p>Nothing called <b>{e(raw)}</b> on Yahoo '
+                    'Finance. Try the company name, e.g. <b>jfrog</b> or <b>nvidia</b>.</p><p><a href="/">Back</a></p></div>')
+    tg = '<input type="hidden" name="telegram" value="on">' if telegram else ""
+    rows = "".join(
+        f'<form method="post" action="{e(action)}" class="row" style="margin:8px 0">'
+        f'<input type="hidden" name="ticker" value="{e(sym)}">{tg}<button>{e(sym)}</button>'
+        f'<span class="muted">{e(label)}</span></form>' for sym, label in matches)
+    return page("Did you mean", f'<h1>Did you mean</h1><div class="card"><p><b>{e(raw)}</b> is not a ticker on Yahoo '
+                f'Finance. Pick one:</p>{rows}<p><a href="/">Cancel</a></p></div>')
 
 
 LEVELS = {
@@ -644,7 +682,11 @@ class Handler(BaseHTTPRequestHandler):
         path = urlparse(self.path).path
         length = min(int(self.headers.get("Content-Length") or 0), 10_000)
         form = parse_qs(self.rfile.read(length).decode("utf-8", "replace"))
-        ticker = clean_ticker(form.get("ticker", [""])[0])
+        raw = form.get("ticker", [""])[0].strip()[:40]
+        ticker = clean_ticker(raw)
+        if path in ("/run", "/watchlist/add") and not (ticker and ticker_known(ticker)):
+            matches = ticker_matches(raw) if raw else []
+            return self._send(200 if matches else 400, suggest_page(path, raw, matches, "telegram" in form))
         back = "/"
         if path == "/run" and ticker:
             back = f"/run/{enqueue(ticker, 'manual', telegram='telegram' in form)['id']}"
@@ -660,7 +702,7 @@ class Handler(BaseHTTPRequestHandler):
             if run and run["status"] == "done":
                 notify(run, telegram=m.group(2) == "telegram", email=m.group(2) == "email")
                 back = f"/run/{run['id']}"
-        elif path in ("/run", "/watchlist/add", "/watchlist/remove"):
+        elif path == "/watchlist/remove":
             return self._send(400, page("Bad ticker", "<p>Ticker: letters, digits and . - = ^ only, up to 15 characters.</p>"))
         self._send(303, location=back)
 

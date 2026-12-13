@@ -17,6 +17,11 @@ from cryptography.hazmat.primitives.asymmetric import padding, rsa  # noqa: E402
 
 import app  # noqa: E402
 
+# No Yahoo calls in tests: every well-formed symbol is known except GOOGLE.
+REAL_MATCHES = app.ticker_matches
+app.ticker_known = lambda t: t != "GOOGLE"
+app.ticker_matches = lambda q: [("GOOG", "Alphabet Inc. · NASDAQ")] if q.lower() == "google" else []
+
 
 def test_clean_ticker():
     assert app.clean_ticker(" nvda ") == "NVDA"
@@ -193,4 +198,28 @@ def test_telegram_checkbox():
     off = urllib.request.urlopen(base + "/run", data=b"ticker=aapl").url.rsplit("/", 1)[1]
     assert app.load_run(on)["telegram"] is True and app.load_run(off)["telegram"] is False
     assert b'name="telegram"' in urllib.request.urlopen(base + "/").read()
+    srv.shutdown()
+
+
+def test_ticker_suggestions():
+    class FakeSearch:
+        def __init__(self, q, **kw):
+            self.quotes = [{"symbol": "NVDA", "shortname": "NVIDIA  Corporation ", "exchDisp": "NASDAQ", "quoteType": "EQUITY"},
+                           {"symbol": "SNVDA=F", "shortname": "NVIDIA future", "quoteType": "FUTURE"},
+                           {"symbol": "<bad>", "quoteType": "EQUITY"}]
+    real, app.yf.Search = app.yf.Search, FakeSearch
+    try:
+        assert REAL_MATCHES("nvidia") == [("NVDA", "NVIDIA Corporation · NASDAQ")]
+    finally:
+        app.yf.Search = real
+    app.RUNS.mkdir(parents=True, exist_ok=True)
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), app.Handler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{srv.server_address[1]}"
+    r = urllib.request.urlopen(base + "/run", data=b"ticker=google&telegram=on")
+    body = r.read().decode()
+    assert r.status == 200 and "Did you mean" in body and 'value="GOOG"' in body and 'name="telegram"' in body
+    assert not any(x["ticker"] == "GOOGLE" for x in app.all_runs())
+    picked = urllib.request.urlopen(base + "/run", data=b"ticker=GOOG&telegram=on").url.rsplit("/", 1)[1]
+    assert app.load_run(picked)["ticker"] == "GOOG" and app.load_run(picked)["telegram"] is True
     srv.shutdown()
