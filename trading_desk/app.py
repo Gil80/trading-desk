@@ -186,6 +186,9 @@ def desk_config() -> dict:
         "max_debate_rounds": int(OPT.get("debate_rounds", 3)),
         "max_risk_discuss_rounds": int(OPT.get("risk_rounds", 2)),
         "output_language": OPT.get("output_language") or "English",
+        # Ticker news from Alpha Vantage (articles with sentiment scores), Yahoo when its
+        # free quota (25 calls/day) runs out or no key is set. Global news stays on Yahoo to save quota.
+        "tool_vendors": {"get_news": "alpha_vantage,yfinance"},
     })
     return cfg
 
@@ -201,13 +204,45 @@ def export_keys() -> None:
             os.environ[name] = value
 
 
+# Social analyst off: Reddit and StockTwits block anonymous access, and an analyst with no
+# posts adds noise to the debate. Put "social" back once there is a licensed source.
+ANALYSTS = ("market", "news", "fundamentals")
+
+PLAIN_PROMPT = """Rewrite this trading desk decision for a private investor who is smart but not a finance professional.
+
+Write in {language}. Use these markdown headings, each followed by 1-3 short paragraphs or a few bullets:
+### The call
+### If you already own it
+### If you don't own it
+### Key prices to watch
+### What would change the call
+
+Rules: plain words; when a technical term is needed, explain it in a few words. Keep every number and date
+from the source. Add nothing that is not in the source. No preamble, no closing remarks.
+
+PORTFOLIO MANAGER DECISION:
+{decision}
+
+TRADER PROPOSAL:
+{trader}"""
+
+
+def plain_summary(llm, state: dict) -> str:
+    msg = llm.invoke(PLAIN_PROMPT.format(
+        language=OPT.get("output_language") or "English",
+        decision=state.get("final_trade_decision", ""),
+        trader=state.get("trader_investment_plan", ""),
+    ))
+    return msg.text.strip()
+
+
 def execute(run: dict) -> None:
     from cli.stats_handler import StatsCallbackHandler
     from tradingagents.dataflows.date_window import get_current_date
     from tradingagents.graph.trading_graph import TradingAgentsGraph
 
     stats = StatsCallbackHandler()
-    ta = TradingAgentsGraph(config=desk_config(), callbacks=[stats])
+    ta = TradingAgentsGraph(selected_analysts=ANALYSTS, config=desk_config(), callbacks=[stats])
     state, rating = ta.propagate(run["ticker"], get_current_date())
     ta.save_reports(state, run["ticker"], save_path=RUNS / run["id"] / "report")
     trader = state.get("trader_investment_plan", "")
@@ -218,8 +253,12 @@ def execute(run: dict) -> None:
         "entry": field(trader, "Entry Price"),
         "stop": field(trader, "Stop Loss"),
         "sizing": field(trader, "Position Sizing"),
-        "stats": stats.get_stats(),
     })
+    try:  # one cheap extra call; the run's result stands without it
+        run["plain"] = plain_summary(ta.quick_thinking_llm, state)
+    except Exception as exc:
+        print(f"Plain-language summary failed: {type(exc).__name__}: {exc}", flush=True)
+    run["stats"] = stats.get_stats()
 
 
 def worker() -> None:
@@ -254,11 +293,23 @@ def scheduler() -> None:
 
 # ---------- notifications ----------
 
+def paragraphs(text: str) -> list[str]:
+    """Fallback for runs without a plain summary: one sentence per paragraph."""
+    return [s for s in re.split(r"(?<=[.;])\s+(?=[A-Z])", text or "") if s]
+
+
+def to_plain_text(md: str) -> str:
+    """Telegram shows raw text: drop markdown heading marks and bold."""
+    return re.sub(r"^#+\s*|\*\*", "", md or "", flags=re.M)
+
+
 def message_text(run: dict) -> str:
     lines = [f"{run['ticker']}: {run.get('verdict')} ({run.get('rating')})", ""]
-    if run.get("summary"):
-        lines += [run["summary"], ""]
-    lines += [f"Entry: {run.get('entry') or '-'} | Stop: {run.get('stop') or '-'} | Size: {run.get('sizing') or '-'}"]
+    if run.get("plain"):
+        lines += [to_plain_text(run["plain"]), ""]
+    else:
+        lines += paragraphs(run.get("summary", "")) + [""]
+        lines += [f"Entry: {run.get('entry') or '-'}", f"Stop: {run.get('stop') or '-'}", f"Size: {run.get('sizing') or '-'}"]
     if OPT.get("public_url"):
         lines += ["", f"{OPT['public_url'].rstrip('/')}/run/{run['id']}"]
     return "\n".join(lines)
@@ -275,11 +326,21 @@ def send_telegram(run: dict) -> None:
     api = f"https://api.telegram.org/bot{token}"
     r = requests.post(f"{api}/sendMessage", timeout=30,
                       data={"chat_id": chat, "text": message_text(run)[:4000], "disable_web_page_preview": "true"})
-    r.raise_for_status()
+    telegram_check(r)
     with open(report_file(run), "rb") as f:
         r = requests.post(f"{api}/sendDocument", timeout=60, data={"chat_id": chat},
                           files={"document": (f"{run['id']}.html", f, "text/html")})
-    r.raise_for_status()
+    telegram_check(r)
+
+
+def telegram_check(r) -> None:
+    """Raise with Telegram's own reason (e.g. 'chat not found'); it never contains the token."""
+    if not r.ok:
+        try:
+            reason = r.json().get("description", "")
+        except ValueError:
+            reason = ""
+        raise RuntimeError(f"HTTP {r.status_code} {reason}".strip())
 
 
 def send_email(run: dict) -> None:
@@ -306,6 +367,8 @@ def notify(run: dict, telegram: bool = True, email: bool = False) -> list[str]:
             continue
         try:
             send(run)
+        except (RuntimeError, smtplib.SMTPException) as exc:  # our own and SMTP messages hold no secrets
+            errors.append(f"{name}: {exc}"[:300])
         except Exception as exc:
             # requests puts the URL (with the bot token) in some errors; keep only the type.
             errors.append(f"{name}: {type(exc).__name__}")
@@ -340,7 +403,7 @@ def track_record() -> tuple[list[dict], dict]:
 CSS = """
 body{font:16px/1.45 system-ui,sans-serif;margin:0;background:#0f1419;color:#e6e6e6}
 main{max-width:760px;margin:auto;padding:16px}
-a{color:#7cc4ff}h1{font-size:1.4em}h2{font-size:1.1em;margin-top:1.6em}
+a{color:#7cc4ff}h1{font-size:1.4em}h2{font-size:1.1em;margin-top:1.6em}h3{font-size:1em;margin:1.3em 0 .3em;color:#9fd0ff}p{margin:.5em 0}
 .card{background:#1a2129;border-radius:10px;padding:12px 14px;margin:10px 0}
 .row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
 input,button{font:inherit;padding:10px 12px;border-radius:8px;border:1px solid #33404d;background:#0f1419;color:inherit}
@@ -399,9 +462,15 @@ def run_page(run: dict) -> bytes:
     body = f'<h1>{e(run["ticker"])} {badge(run)}</h1><div class="card">'
     if run["status"] == "done":
         s = run.get("stats", {})
-        body += (f'<p><b>Rating:</b> {e(run["rating"])}</p><p>{e(run.get("summary", ""))}</p>'
-                 f'<p><b>Entry:</b> {e(run.get("entry") or "-")} · <b>Stop:</b> {e(run.get("stop") or "-")} · '
-                 f'<b>Size:</b> {e(run.get("sizing") or "-")}</p>'
+        if run.get("plain"):
+            from markdown_it import MarkdownIt  # installed with TradingAgents; html off escapes model output
+
+            summary = MarkdownIt("commonmark", {"html": False}).render(run["plain"])
+        else:
+            summary = "".join(f"<p>{e(s)}</p>" for s in paragraphs(run.get("summary", "")))
+        body += (f'<p><b>Rating:</b> {e(run["rating"])}</p>{summary}'
+                 f'<h3>Trader\'s levels</h3><p><b>Entry:</b> {e(run.get("entry") or "-")}<br>'
+                 f'<b>Stop:</b> {e(run.get("stop") or "-")}</p><p><b>Size:</b> {e(run.get("sizing") or "-")}</p>'
                  f'<p><a href="/run/{run["id"]}/report.html"><b>Full report: analysts, debate, trader, risk team</b></a></p>'
                  f'<p class="muted">{s.get("llm_calls", 0)} LLM calls · {s.get("tokens_in", 0):,} tokens in · '
                  f'{s.get("tokens_out", 0):,} tokens out</p>'

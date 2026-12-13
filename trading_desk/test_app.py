@@ -104,3 +104,44 @@ def test_web_smoke():
     app.recover()
     assert all(r["status"] == "failed" for r in app.all_runs())
     srv.shutdown()
+
+
+def test_readability_helpers():
+    text = "Reduce exposure. For holders, trim to 50%; keep a stop at 123.88. Time horizon: 4-8 weeks."
+    assert app.paragraphs(text) == ["Reduce exposure.", "For holders, trim to 50%; keep a stop at 123.88.",
+                                    "Time horizon: 4-8 weeks."]
+    assert app.to_plain_text("### The call\n**Hold** for now") == "The call\nHold for now"
+
+
+def test_plain_summary_and_page():
+    class Msg:
+        text = " ### The call\nDon't buy yet. "
+
+    class LLM:
+        def invoke(self, prompt):
+            assert "123.88" in prompt and "English" in prompt
+            return Msg()
+
+    state = {"final_trade_decision": "**Executive Summary**: stop at 123.88", "trader_investment_plan": ""}
+    plain = app.plain_summary(LLM(), state)
+    assert plain == "### The call\nDon't buy yet."
+    run = {"id": "NVDA_20261213_184549", "ticker": "NVDA", "status": "done", "rating": "Hold",
+           "verdict": "REJECTED", "plain": plain + "\n<script>x</script>", "created": "2026-12-13T18:45:49",
+           "source": "manual"}
+    html_page = app.run_page(run).decode()
+    assert "<h3>The call</h3>" in html_page and "<script>x" not in html_page  # model output is escaped
+    assert app.message_text(run).startswith("NVDA: REJECTED (Hold)\n\nThe call\n")
+
+
+def test_telegram_reason():
+    class R:
+        ok, status_code = False, 400
+
+        def json(self):
+            return {"ok": False, "description": "Bad Request: chat not found"}
+
+    try:
+        app.telegram_check(R())
+        raise AssertionError("no error raised")
+    except RuntimeError as e:
+        assert str(e) == "HTTP 400 Bad Request: chat not found"
