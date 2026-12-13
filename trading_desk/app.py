@@ -186,9 +186,6 @@ def desk_config() -> dict:
         "max_debate_rounds": int(OPT.get("debate_rounds", 3)),
         "max_risk_discuss_rounds": int(OPT.get("risk_rounds", 2)),
         "output_language": OPT.get("output_language") or "English",
-        # Ticker news from Alpha Vantage (articles with sentiment scores), Yahoo when its
-        # free quota (25 calls/day) runs out or no key is set. Global news stays on Yahoo to save quota.
-        "tool_vendors": {"get_news": "alpha_vantage,yfinance"},
     })
     return cfg
 
@@ -198,7 +195,6 @@ def export_keys() -> None:
 
     env = get_api_key_env(OPT.get("llm_provider", "anthropic"))
     for name, value in ((env, OPT.get("api_key")),
-                        ("ALPHA_VANTAGE_API_KEY", OPT.get("alpha_vantage_api_key")),
                         ("FRED_API_KEY", OPT.get("fred_api_key"))):
         if name and value:
             os.environ[name] = value

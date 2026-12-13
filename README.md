@@ -6,7 +6,7 @@ Engine: [TradingAgents](https://github.com/TauricResearch/TradingAgents) **v0.7.
 
 ## What one run does
 
-1. **Research:** 3 analysts in parallel. Fundamentals (SEC filings, Yahoo), news (Alpha Vantage with per-article sentiment scores, Yahoo as fallback) and market/technicals.
+1. **Research:** 3 analysts in parallel. Fundamentals (SEC filings, Yahoo), news (Yahoo) and market/technicals.
    - The social media analyst is off: Reddit and StockTwits block anonymous access, and Reddit's API has no route for individuals. Re-enable it in `ANALYSTS` (`app.py`) once there is a licensed source.
 2. **Debate:** a bull and a bear argue for `debate_rounds` rounds. A research manager weighs it.
 3. **Plan:** the trader proposes action, entry, stop and size. An aggressive, a conservative and a neutral risk analyst attack it for `risk_rounds` rounds.
@@ -28,7 +28,6 @@ Research output from language models, not financial advice. Models can misquote 
 | Telegram bot token | Telegram: message `@BotFather`, send `/newbot` | For Telegram reports |
 | Telegram chat ID | Send your new bot any message, then open `https://api.telegram.org/bot<TOKEN>/getUpdates` and copy `chat.id` | For Telegram reports |
 | Gmail app password | myaccount.google.com/apppasswords (needs 2-step verification) | For email |
-| Alpha Vantage key | alphavantage.co/support/#api-key (free, 25 calls/day) | Recommended: news with sentiment scores |
 | FRED key | fred.stlouisfed.org (free) | Recommended: macro data (rates, inflation) |
 
 A Claude Pro/Max subscription cannot be used here: Anthropic only allows subscription logins in its own apps.

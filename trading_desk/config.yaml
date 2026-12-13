@@ -1,5 +1,5 @@
 name: Trading Desk
-version: "0.2.0"
+version: "0.2.1"
 slug: trading_desk
 description: Multi-agent stock research desk - analysts, bull/bear debate, trader, risk team, portfolio manager.
 url: https://github.com/Gil80/trading-desk
@@ -35,7 +35,6 @@ options:
   smtp_user: ""
   smtp_password: ""
   email_to: ""
-  alpha_vantage_api_key: ""
   fred_api_key: ""
 schema:
   llm_provider: list(anthropic|openai|google|openrouter|deepseek|xai)
@@ -59,5 +58,4 @@ schema:
   smtp_user: str?
   smtp_password: password?
   email_to: email?
-  alpha_vantage_api_key: password?
   fred_api_key: password?
