@@ -88,12 +88,16 @@ def field(text: str, label: str) -> str:
     return m.group(1).strip() if m else ""
 
 
-def is_due(now: datetime, run_times: list[str], fired: set) -> str | None:
-    """The slot key to fire now, or None. Weekdays only."""
+DAYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
+WEEKDAYS = list(DAYS[:5])
+
+
+def is_due(now: datetime, run_times: list[str], fired: set, run_days: list[str] = WEEKDAYS) -> str | None:
+    """The slot key to fire now, or None."""
     # shortcut: market holidays still run (wasted tokens, same data); add a holiday calendar if that costs real money.
     hm = now.strftime("%H:%M")
     key = f"{now.date()} {hm}"
-    if now.weekday() < 5 and hm in run_times and key not in fired:
+    if DAYS[now.weekday()] in run_days and hm in run_times and key not in fired:
         return key
     return None
 
@@ -318,7 +322,7 @@ def worker() -> None:
 def scheduler() -> None:
     fired: set = set()
     while True:
-        key = is_due(datetime.now(TZ), OPT.get("run_times", []), fired)
+        key = is_due(datetime.now(TZ), OPT.get("run_times", []), fired, OPT.get("run_days") or WEEKDAYS)
         if key:
             fired.add(key)
             for t in get_watchlist():
@@ -549,6 +553,7 @@ def home() -> bytes:
         for r in runs)
     busy = any(r["status"] in ("queued", "running") for r in runs)
     times = ", ".join(OPT.get("run_times", [])) or "none"
+    days = ", ".join(d.title() for d in DAYS if d in (OPT.get("run_days") or WEEKDAYS))
     auto = "on" if OPT.get("telegram_auto") else "off"
     return page("Trading Desk", f"""
 <h1>Trading Desk</h1>
@@ -560,7 +565,7 @@ def home() -> bytes:
 <form method="post" action="/watchlist/add" class="row" style="margin-top:10px">
 <input name="ticker" placeholder="Add ticker or company" required><button class="sec">Add</button></form>
 <form method="post" action="/run-watchlist" class="row" style="margin-top:10px"><button>Run whole watchlist</button>{TG_BOX}</form>
-<p class="muted">Scheduled on weekdays at {html.escape(times)} ({html.escape(str(TZ))}). Telegram for scheduled runs: {auto}. Change both in the add-on configuration.</p></div>
+<p class="muted">Scheduled on {html.escape(days)} at {html.escape(times)} ({html.escape(str(TZ))}). Telegram for scheduled runs: {auto}. Change both in the add-on configuration.</p></div>
 <h2>Runs</h2><div class="card"><table><tr><th>Ticker</th><th>Verdict</th><th>Rating</th><th>When</th></tr>{rows}</table></div>
 <p class="muted">Research output from language models, not financial advice. Check every number before acting.</p>
 """, refresh=busy)

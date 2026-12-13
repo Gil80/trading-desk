@@ -53,6 +53,8 @@ def test_is_due():
     assert app.is_due(mon, ["16:45"], fired) is None  # fires once per slot
     assert app.is_due(datetime(2026, 12, 13, 16, 45), ["16:45"], set()) is None  # Sunday
     assert app.is_due(datetime(2026, 12, 14, 16, 46), ["16:45"], set()) is None
+    assert app.is_due(datetime(2026, 12, 14, 14, 30), ["14:30"], set(), ["mon"])  # Monday-only
+    assert app.is_due(datetime(2026, 12, 15, 14, 30), ["14:30"], set(), ["mon"]) is None  # Tuesday
 
 
 def test_pct():

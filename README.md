@@ -44,7 +44,8 @@ Add-on > Configuration. Fill in `api_key`, `public_url` (your `https://trading.<
 
 - Models: `claude-sonnet-5` for the managers, `claude-haiku-4-5` for analysts and debaters.
 - `debate_rounds: 3`, `risk_rounds: 2`.
-- `run_times: ["16:45"]` Israel time on weekdays (US market open is 16:30). Add more times for several runs a day.
+- `run_times: ["14:30"]` Israel time, before the US open (16:30), so each run uses the previous full trading day. More runs a day add cost, not information.
+- `run_days: [mon, tue, wed, thu, fri]`. Set to `[mon]` for one run a week, which suits the desk's weeks-long view; run a ticker by hand after big news.
 - `telegram_auto: false`. Scheduled runs are not sent to Telegram. Manual runs have a "Send to Telegram when done" checkbox, and each run page has a Send button. Set to true to send every scheduled run.
 - `email_auto: false`. Email on demand from each run's page. Set to true to also email every finished run.
 
