@@ -206,15 +206,17 @@ ANALYSTS = ("market", "news", "fundamentals")
 
 PLAIN_PROMPT = """Rewrite this trading desk decision for a private investor who is smart but not a finance professional.
 
-Write in {language}. Use these markdown headings, each followed by 1-3 short paragraphs or a few bullets:
-### The call
-### If you already own it
-### If you don't own it
-### Key prices to watch
-### What would change the call
+Write in {language}. Be brief: at most 120 words in total. Use exactly these headings, each followed by
+one or two short bullets ("- ", one line each):
+### 🎯 The call
+### 💼 If you own it
+### 🛒 If you don't own it
+### 📍 Key prices
+### 🔄 What would change the call
 
-Rules: plain words; when a technical term is needed, explain it in a few words. Keep every number and date
-from the source. Add nothing that is not in the source. No preamble, no closing remarks.
+Rules: plain words, no jargon (if a term is unavoidable, explain it in a few words). Bold every number,
+price, percentage and date with **double asterisks**. Keep the numbers that matter (entry, stop, targets,
+size, dates). Add nothing that is not in the source. No preamble, no closing remarks.
 
 PORTFOLIO MANAGER DECISION:
 {decision}
@@ -294,21 +296,42 @@ def paragraphs(text: str) -> list[str]:
     return [s for s in re.split(r"(?<=[.;])\s+(?=[A-Z])", text or "") if s]
 
 
+def bullets(md: str) -> str:
+    return re.sub(r"^[-*] ", "• ", md or "", flags=re.M)
+
+
 def to_plain_text(md: str) -> str:
-    """Telegram shows raw text: drop markdown heading marks and bold."""
-    return re.sub(r"^#+\s*|\*\*", "", md or "", flags=re.M)
+    """For email: drop markdown heading marks and bold."""
+    return bullets(re.sub(r"^#+\s*|\*\*", "", md or "", flags=re.M))
 
 
-def message_text(run: dict) -> str:
-    lines = [f"{run['ticker']}: {run.get('verdict')} ({run.get('rating')})", ""]
-    if run.get("plain"):
-        lines += [to_plain_text(run["plain"]), ""]
-    else:
-        lines += paragraphs(run.get("summary", "")) + [""]
-        lines += [f"Entry: {run.get('entry') or '-'}", f"Stop: {run.get('stop') or '-'}", f"Size: {run.get('sizing') or '-'}"]
+def telegram_html(md: str) -> str:
+    """Telegram HTML mode: headings and **x** become bold; everything else is escaped."""
+    s = html.escape(md or "", quote=False)
+    s = re.sub(r"^#+\s*(.+)$", lambda m: "<b>" + m.group(1).replace("**", "") + "</b>", s, flags=re.M)
+    return bullets(re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", s))
+
+
+VERDICT_ICON = {"APPROVED": "✅", "REJECTED": "❌", "REVIEW": "⚠️"}
+
+
+def message_text(run: dict, limit: int | None = None, telegram: bool = False) -> str:
+    """Verdict and link first, so a length cut (Telegram) never loses them."""
+    icon = VERDICT_ICON.get(run.get("verdict"), "")
+    head = [f"{icon} **{run['ticker']}: {run.get('verdict')}** ({run.get('rating')})".strip()]
     if OPT.get("public_url"):
-        lines += ["", f"{OPT['public_url'].rstrip('/')}/run/{run['id']}"]
-    return "\n".join(lines)
+        head.append(f"{OPT['public_url'].rstrip('/')}/run/{run['id']}")
+    if run.get("plain"):
+        body = run["plain"]
+    else:
+        body = "\n".join(paragraphs(run.get("summary", "")) + [
+            "", f"Entry: {run.get('entry') or '-'}", f"Stop: {run.get('stop') or '-'}", f"Size: {run.get('sizing') or '-'}"])
+    text = "\n".join(head) + "\n\n" + body
+    if limit and len(text) > limit:
+        note = "\n\n[Cut to fit Telegram. Full text in the app and the attached report.]"
+        cut = text[:limit - len(note)]
+        text = cut[:cut.rfind("\n")] + note
+    return telegram_html(text) if telegram else to_plain_text(text)
 
 
 def report_file(run: dict) -> Path:
@@ -321,7 +344,8 @@ def send_telegram(run: dict) -> None:
         raise RuntimeError("Telegram is not configured")
     api = f"https://api.telegram.org/bot{token}"
     r = requests.post(f"{api}/sendMessage", timeout=30,
-                      data={"chat_id": chat, "text": message_text(run)[:4000], "disable_web_page_preview": "true"})
+                      data={"chat_id": chat, "text": message_text(run, limit=4000, telegram=True),
+                            "parse_mode": "HTML", "disable_web_page_preview": "true"})
     telegram_check(r)
     with open(report_file(run), "rb") as f:
         r = requests.post(f"{api}/sendDocument", timeout=60, data={"chat_id": chat},

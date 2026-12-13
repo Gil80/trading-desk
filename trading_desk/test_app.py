@@ -130,7 +130,7 @@ def test_plain_summary_and_page():
            "source": "manual"}
     html_page = app.run_page(run).decode()
     assert "<h3>The call</h3>" in html_page and "<script>x" not in html_page  # model output is escaped
-    assert app.message_text(run).startswith("NVDA: REJECTED (Hold)\n\nThe call\n")
+    assert app.message_text(run).startswith("❌ NVDA: REJECTED (Hold)\n\nThe call\n")
 
 
 def test_telegram_reason():
@@ -145,3 +145,26 @@ def test_telegram_reason():
         raise AssertionError("no error raised")
     except RuntimeError as e:
         assert str(e) == "HTTP 400 Bad Request: chat not found"
+
+
+def test_telegram_cut_keeps_link():
+    app.OPT["public_url"] = "https://trading.example.org"
+    try:
+        run = {"id": "NVDA_20261213_193151", "ticker": "NVDA", "verdict": "REJECTED", "rating": "Hold",
+               "plain": "\n".join(f"line {i} " + "x" * 80 for i in range(100))}
+        text = app.message_text(run, limit=4000)
+        assert len(text) <= 4000
+        assert text.splitlines()[1] == "https://trading.example.org/run/NVDA_20261213_193151"
+        assert text.endswith("attached report.]") and "\nline 9 " in text
+        assert len(app.message_text(run)) > 4000  # email gets the full text
+    finally:
+        app.OPT.pop("public_url")
+
+
+def test_telegram_html():
+    md = "### 🎯 The **call**\n- Buy below **$124.30** <now> & wait\n**NVDA: REJECTED**"
+    out = app.telegram_html(md)
+    assert out == "<b>🎯 The call</b>\n• Buy below <b>$124.30</b> &lt;now&gt; &amp; wait\n<b>NVDA: REJECTED</b>"
+    run = {"id": "X_20261213_000000", "ticker": "X", "verdict": "APPROVED", "rating": "Buy", "plain": md}
+    assert app.message_text(run, telegram=True).startswith("✅ <b>X: APPROVED</b> (Buy)")
+    assert "**" not in app.message_text(run) and "<b>" not in app.message_text(run)  # email: plain
